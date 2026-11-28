@@ -474,23 +474,24 @@ void loop() {
   // BLE provisioning flow
   if (wifiReceived) {
     wifiReceived = false;
-    Serial.println("🔄 WiFi config received...");
-    if (pStatus) { pStatus->setValue("connecting"); pStatus->notify(); }
+    Serial.println("🔄 WiFi config received — saving to NVS...");
+
+    // Lưu ngay vào NVS trước khi thử kết nối để không bao giờ mất cấu hình
+    prefs.begin("wifi", false);
+    prefs.putString("ssid", rxSSID);
+    prefs.putString("pass", rxPass);
+    prefs.end();
+
+    if (pStatus) {
+      pStatus->setValue("saved");
+      pStatus->notify();
+    }
     delay(500);
 
-    if (connectWiFi(rxSSID, rxPass)) {
-      prefs.begin("wifi", false);
-      prefs.putString("ssid", rxSSID);
-      prefs.putString("pass", rxPass);
-      prefs.end();
-      delay(1500);
-      Serial.println("🔄 Restarting into camera mode...");
-      delay(300);
-      ESP.restart();
-    } else {
-      delay(2000);
-      ESP.restart();
-    }
+    Serial.println("🔄 Restarting into WiFi + Camera mode...");
+    BLEDevice::deinit(true); // Tắt hẳn BLE giải phóng radio/RAM
+    delay(300);
+    ESP.restart();
   }
 
   // Gửi ảnh lên Render AI mỗi 2 giây khi đang ở chế độ camera
