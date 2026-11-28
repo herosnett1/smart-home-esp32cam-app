@@ -6,3 +6,4 @@ paho-mqtt
 mediapipe
 scikit-image
 Pillow
+requests
