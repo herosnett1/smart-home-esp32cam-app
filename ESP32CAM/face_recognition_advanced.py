@@ -26,13 +26,14 @@ app = Flask(__name__)
 # ============================================================
 # CONFIG
 # ============================================================
-IMG_DIR  = "img"
-TEMP_DIR = "temp"
-DB_FILE  = "members.db"
+BASE_DIR    = os.path.dirname(os.path.abspath(__file__))
+IMG_DIR     = os.path.join(BASE_DIR, "img")
+TEMP_DIR    = os.path.join(BASE_DIR, "temp")
+DB_FILE     = os.path.join(BASE_DIR, "members.db")
 
 ESP32_IP          = "192.168.1.200"  # default — bị ghi đè bởi esp32_config.json nếu có
 ESP32_CAPTURE_PORT = 80              # port riêng cho /capture — không tranh với stream port 81
-CONFIG_FILE = "esp32_config.json"
+CONFIG_FILE = os.path.join(BASE_DIR, "esp32_config.json")
 
 def _load_esp32_config():
     global ESP32_IP, ESP32_CAPTURE_PORT
@@ -660,6 +661,22 @@ def init_db():
     ''')
     conn.commit(); conn.close()
 
+def _resolve_pose_path(raw_path):
+    """Chuẩn hóa đường dẫn ảnh từ SQLite (Windows/Linux) để chạy ổn định trên Render."""
+    if not raw_path:
+        return None
+    norm = raw_path.replace("\\", "/")
+    if norm.startswith("ESP32CAM/"):
+        norm = norm[len("ESP32CAM/"):]
+    for candidate in (
+        norm,
+        os.path.join(BASE_DIR, norm),
+        os.path.join(IMG_DIR, os.path.basename(norm)),
+    ):
+        if os.path.exists(candidate):
+            return candidate
+    return None
+
 def load_known_faces():
     global known_templates, known_names, known_info
     nt, nn, ni = [], [], {}
@@ -669,8 +686,8 @@ def load_known_faces():
         key = f"{row['user_id']}_{row['name']}"
         member_has_template = False
         for p in ['pose1', 'pose2', 'pose3']:
-            path = row[p]
-            if path and os.path.exists(path):
+            path = _resolve_pose_path(row[p])
+            if path:
                 bgr = cv2.imread(path)
                 if bgr is not None:
                     pose_num = int(p[-1])
