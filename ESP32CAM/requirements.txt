@@ -3,7 +3,7 @@ waitress
 numpy
 opencv-python-headless
 paho-mqtt
-mediapipe
+mediapipe==0.10.14
 scikit-image
 Pillow
 requests
