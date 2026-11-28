@@ -18,6 +18,7 @@ import mediapipe as mp
 import time
 import json
 import paho.mqtt.client as mqtt
+from skimage.feature import hog, local_binary_pattern
 
 
 app = Flask(__name__)
@@ -50,10 +51,10 @@ def _save_esp32_config():
 
 _load_esp32_config()  # đọc config ngay khi import
 
-MQTT_BROKER = "1ef998ab22bd4df3bc84b3aea3525fa7.s1.eu.hivemq.cloud"
+MQTT_BROKER = "x4110724.ala.asia-southeast1.emqxsl.com"
 MQTT_PORT   = 8883
-MQTT_USER   = "phungthinh"
-MQTT_PASS   = "@Phungthinh2611"
+MQTT_USER   = "smarthome"
+MQTT_PASS   = "Smarthome@2024"
 
 # Bypass proxy hệ thống — requests tới ESP32 trên LAN không qua proxy
 _NO_PROXY = {"http": "", "https": ""}
@@ -61,8 +62,23 @@ _NO_PROXY = {"http": "", "https": ""}
 # Recognition tuning
 CAPTURE_INTERVAL  = 1.0    # giây giữa mỗi lần lấy frame
 NUM_WORKERS       = 1      # 1 worker đủ — AI xử lý ~23ms, capture 1 frame/s
-MATCH_THRESHOLD   = 0.78   # cosine similarity tối thiểu
+MATCH_THRESHOLD   = 0.62   # ngưỡng cho embedding HOG + LBP + grayscale + color
+MATCH_MARGIN      = 0.035  # best phải hơn người thứ hai tối thiểu mức này
 COOLDOWN_SECONDS  = 6.0    # sau nhận diện thành công, dừng capture 6s
+FACE_SIZE         = 96     # crop chuẩn lớn hơn 64x64 để giữ chi tiết hơn
+RECOGNIZER_VERSION = "hog_lbp_color_v2"
+
+# Face detection guard — tránh nhận nhầm đồ vật/chuyển động thành khuôn mặt
+FACE_DETECTION_CONFIDENCE = 0.72
+TRAIN_FACE_DETECTION_CONFIDENCE = 0.45
+ENROLL_FACE_DETECTION_CONFIDENCE = 0.45
+FACE_CONFIRM_FRAMES       = 2
+FACE_CONFIRM_IOU          = 0.30
+FACE_MIN_AREA_RATIO       = 0.015
+FACE_MAX_AREA_RATIO       = 0.45
+FACE_MIN_ASPECT_RATIO     = 0.65
+FACE_MAX_ASPECT_RATIO     = 1.55
+ENABLE_HAAR_FALLBACK      = False
 
 # MQTT topics — phải khớp với AppConfig trong Flutter
 TOPIC_FACE_RESULT = "home/face_recognition/result"
@@ -143,7 +159,7 @@ def init_mqtt():
             callback_api_version=mqtt.CallbackAPIVersion.VERSION2
         )
         mqtt_client.username_pw_set(MQTT_USER, MQTT_PASS)
-        mqtt_client.tls_set()  # SSL cho HiveMQ Cloud port 8883
+        mqtt_client.tls_set()  # TLS cho EMQX Cloud port 8883
         mqtt_client.on_connect    = on_connect
         mqtt_client.on_disconnect = on_disconnect
         mqtt_client.reconnect_delay_set(min_delay=2, max_delay=60)
@@ -187,9 +203,46 @@ def capture_frame():
 # ============================================================
 mp_face = mp.solutions.face_detection
 
-def detect_faces(frame):
+def _valid_face_box(frame, bbox, score=1.0, min_confidence=FACE_DETECTION_CONFIDENCE):
+    x, y, w, h = bbox
+    fh, fw = frame.shape[:2]
+    if w <= 0 or h <= 0:
+        return False
+    area_ratio = (w * h) / float(fw * fh)
+    aspect = w / float(h)
+    if score < min_confidence:
+        return False
+    if area_ratio < FACE_MIN_AREA_RATIO or area_ratio > FACE_MAX_AREA_RATIO:
+        return False
+    if aspect < FACE_MIN_ASPECT_RATIO or aspect > FACE_MAX_ASPECT_RATIO:
+        return False
+    return True
+
+def _expand_face_box(frame, bbox, pad_ratio=0.2):
+    x, y, w, h = bbox
+    fh, fw = frame.shape[:2]
+    mx, my = int(w * pad_ratio), int(h * pad_ratio)
+    x, y = max(0, x - mx), max(0, y - my)
+    w, h = min(fw - x, w + 2 * mx), min(fh - y, h + 2 * my)
+    return x, y, w, h
+
+def _bbox_iou(a, b):
+    if not a or not b:
+        return 0.0
+    ax, ay, aw, ah = a
+    bx, by, bw, bh = b
+    ax2, ay2 = ax + aw, ay + ah
+    bx2, by2 = bx + bw, by + bh
+    ix1, iy1 = max(ax, bx), max(ay, by)
+    ix2, iy2 = min(ax2, bx2), min(ay2, by2)
+    iw, ih = max(0, ix2 - ix1), max(0, iy2 - iy1)
+    inter = iw * ih
+    union = aw * ah + bw * bh - inter
+    return inter / union if union > 0 else 0.0
+
+def detect_faces(frame, min_confidence=FACE_DETECTION_CONFIDENCE, allow_haar=ENABLE_HAAR_FALLBACK):
     faces = []
-    with mp_face.FaceDetection(model_selection=1, min_detection_confidence=0.5) as fd:
+    with mp_face.FaceDetection(model_selection=1, min_detection_confidence=min_confidence) as fd:
         rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
         res = fd.process(rgb)
         if res.detections:
@@ -198,16 +251,17 @@ def detect_faces(frame):
                 b = det.location_data.relative_bounding_box
                 x, y = int(b.xmin * w), int(b.ymin * h)
                 fw, fh = int(b.width * w), int(b.height * h)
-                mx, my = int(fw * 0.2), int(fh * 0.2)
-                x, y = max(0, x - mx), max(0, y - my)
-                fw, fh = min(w - x, fw + 2*mx), min(h - y, fh + 2*my)
-                if fw >= 40 and fh >= 40:
-                    faces.append({'bbox': (x, y, fw, fh), 'score': float(det.score[0])})
-    if not faces:
+                score = float(det.score[0])
+                bbox = _expand_face_box(frame, (x, y, fw, fh))
+                if bbox[2] >= 40 and bbox[3] >= 40 and _valid_face_box(frame, bbox, score, min_confidence):
+                    faces.append({'bbox': bbox, 'score': score, 'source': 'mediapipe'})
+    if not faces and allow_haar:
         cascade = cv2.CascadeClassifier(cv2.data.haarcascades + 'haarcascade_frontalface_default.xml')
         gray = cv2.equalizeHist(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY))
-        for (x, y, w, h) in cascade.detectMultiScale(gray, 1.05, 3, minSize=(30, 30)):
-            faces.append({'bbox': (x, y, w, h), 'score': 0.7})
+        for (x, y, w, h) in cascade.detectMultiScale(gray, 1.08, 5, minSize=(45, 45)):
+            bbox = (x, y, w, h)
+            if _valid_face_box(frame, bbox, min_confidence):
+                faces.append({'bbox': bbox, 'score': min_confidence, 'source': 'haar'})
     return faces
 
 def enhance(image):
@@ -227,23 +281,122 @@ def enhance(image):
         bgr = cv2.cvtColor(np.array(pil), cv2.COLOR_RGB2BGR)
     return bgr
 
-def extract_template(frame, bbox):
-    x, y, w, h = bbox
-    crop = frame[y:y+h, x:x+w]
-    if crop.size == 0:
-        return None
-    # Resize cố định 64x64, enhance, flatten thành vector
-    resized = cv2.resize(crop, (64, 64))
-    enh = enhance(resized)
-    gray = cv2.equalizeHist(cv2.cvtColor(enh, cv2.COLOR_BGR2GRAY))
-    vec = gray.flatten().astype(np.float32)
+def _safe_l2(vec):
     norm = np.linalg.norm(vec)
-    return vec / norm if norm > 0 else vec
+    return vec / norm if norm > 1e-6 else vec
+
+def _face_crop(frame, bbox):
+    x, y, w, h = bbox
+    fh, fw = frame.shape[:2]
+    cx, cy = x + w / 2.0, y + h / 2.0
+    side = int(max(w, h) * 1.25)
+    x1 = max(0, int(cx - side / 2))
+    y1 = max(0, int(cy - side / 2))
+    x2 = min(fw, int(cx + side / 2))
+    y2 = min(fh, int(cy + side / 2))
+    crop = frame[y1:y2, x1:x2]
+    if crop.size == 0 or crop.shape[0] < 40 or crop.shape[1] < 40:
+        return None
+    return cv2.resize(crop, (FACE_SIZE, FACE_SIZE), interpolation=cv2.INTER_AREA)
+
+def _fallback_enroll_crop(frame, pose=1):
+    """Crop dự phòng chỉ dùng cho ảnh enroll/member do người dùng chọn thủ công.
+    Không dùng cho live camera để tránh nhận nhầm chuyển động thành người.
+    """
+    fh, fw = frame.shape[:2]
+    side = int(min(fw, fh) * 0.78)
+    if side < 40:
+        return None
+    cx = fw * 0.50
+    if int(pose) == 2:
+        cx = fw * 0.45
+    elif int(pose) == 3:
+        cx = fw * 0.55
+    cy = fh * 0.42
+    x1 = max(0, int(cx - side / 2))
+    y1 = max(0, int(cy - side / 2))
+    x2 = min(fw, x1 + side)
+    y2 = min(fh, y1 + side)
+    if x2 - x1 < 40 or y2 - y1 < 40:
+        return None
+    crop = frame[y1:y2, x1:x2]
+    return cv2.resize(crop, (FACE_SIZE, FACE_SIZE), interpolation=cv2.INTER_AREA)
+
+def _member_crop(frame, pose=1):
+    faces = detect_faces(
+        frame,
+        min_confidence=TRAIN_FACE_DETECTION_CONFIDENCE,
+        allow_haar=True
+    )
+    if faces:
+        best = max(faces, key=lambda f: f['score'])
+        crop = _face_crop(frame, best['bbox'])
+        if crop is not None:
+            return crop, best.get('source', 'detector')
+    crop = _fallback_enroll_crop(frame, pose)
+    return crop, 'fallback_crop' if crop is not None else 'none'
+
+def _embedding_from_crop(crop):
+    """Embedding nhẹ, không cần dlib/onnx:
+    - HOG giữ hình dạng khuôn mặt.
+    - LBP histogram ổn hơn với ánh sáng.
+    - Grayscale downsample giữ cấu trúc tổng thể.
+    - HSV histogram thêm thông tin màu/da.
+    Các nhóm feature được normalize riêng rồi ghép lại để tránh nhóm dài áp đảo.
+    """
+    enh = enhance(crop)
+    gray = cv2.equalizeHist(cv2.cvtColor(enh, cv2.COLOR_BGR2GRAY))
+
+    hog_feat = hog(
+        gray,
+        orientations=9,
+        pixels_per_cell=(12, 12),
+        cells_per_block=(2, 2),
+        block_norm="L2-Hys",
+        transform_sqrt=True,
+        feature_vector=True,
+    ).astype(np.float32)
+
+    lbp = local_binary_pattern(gray, P=8, R=1, method="uniform")
+    lbp_hist, _ = np.histogram(lbp.ravel(), bins=np.arange(0, 11), range=(0, 10))
+    lbp_hist = lbp_hist.astype(np.float32)
+
+    small = cv2.resize(gray, (32, 32), interpolation=cv2.INTER_AREA).astype(np.float32) / 255.0
+    small = small.flatten()
+
+    hsv = cv2.cvtColor(enh, cv2.COLOR_BGR2HSV)
+    color_hist = cv2.calcHist([hsv], [0, 1], None, [12, 8], [0, 180, 0, 256]).flatten().astype(np.float32)
+
+    parts = [
+        _safe_l2(hog_feat) * 0.50,
+        _safe_l2(lbp_hist) * 0.20,
+        _safe_l2(small) * 0.20,
+        _safe_l2(color_hist) * 0.10,
+    ]
+    return _safe_l2(np.concatenate(parts).astype(np.float32))
+
+def extract_template(frame, bbox):
+    crop = _face_crop(frame, bbox)
+    if crop is None:
+        return None
+    return _embedding_from_crop(crop)
+
+def _augment_face_crops(crop):
+    """Tạo mẫu train phụ từ mỗi pose để chịu sáng/tương phản/lệch nhỏ tốt hơn."""
+    variants = [crop]
+    variants.append(cv2.flip(crop, 1))
+    variants.append(cv2.convertScaleAbs(crop, alpha=1.12, beta=10))
+    variants.append(cv2.convertScaleAbs(crop, alpha=0.92, beta=-8))
+    center = (FACE_SIZE // 2, FACE_SIZE // 2)
+    for angle in (-5, 5):
+        mat = cv2.getRotationMatrix2D(center, angle, 1.0)
+        variants.append(cv2.warpAffine(crop, mat, (FACE_SIZE, FACE_SIZE), borderMode=cv2.BORDER_REFLECT))
+    return variants
 
 def compare_templates(t1, t2):
     if t1 is None or t2 is None:
         return 0.0
-    # Cosine similarity — cùng shape vì cùng flatten từ 64x64
+    # Cosine similarity trên embedding đã normalize
     score = float(np.dot(t1, t2))
     return max(0.0, min(1.0, score))
 
@@ -252,7 +405,7 @@ def compare_templates(t1, t2):
 # ============================================================
 
 detector = mp.solutions.face_detection.FaceDetection(
-    model_selection=1, min_detection_confidence=0.5
+    model_selection=1, min_detection_confidence=FACE_DETECTION_CONFIDENCE
 )
 
 def _drain_capture(duration: float):
@@ -268,6 +421,89 @@ def _drain_capture(duration: float):
             pass
         time.sleep(CAPTURE_INTERVAL)
 
+def process_frame_and_publish(frame):
+    """Xử lý nhận diện 1 frame nhận được và publish MQTT kết quả."""
+    if frame is None:
+        return {'status': 'error', 'message': 'Frame is None'}
+
+    ts = int(time.time() * 1000)
+    fh, fw = frame.shape[:2]
+    faces = detect_faces(frame)
+
+    if not faces:
+        publish(TOPIC_FACE_BOX, {'clear': True, 'ts': ts})
+        print("🚫 No face")
+        return {'status': 'no_face', 'ts': ts}
+
+    best = max(faces, key=lambda f: f['score'])
+    x, y, w, h = best['bbox']
+    print(f"👤 face score={best['score']:.2f} source={best.get('source', 'unknown')}")
+
+    publish(TOPIC_FACE_BOX, {
+        'x': round(x / fw, 4), 'y': round(y / fh, 4),
+        'w': round(w / fw, 4), 'h': round(h / fh, 4),
+        'ts': ts,
+    })
+
+    # ── Match ────────────────────────────────────────────
+    templ = extract_template(frame, best['bbox'])
+    if templ is None:
+        print("⚠️ Face crop/template failed — skip matching")
+        return {'status': 'template_failed', 'ts': ts}
+
+    with lock:
+        lt, ln, li = list(known_templates), list(known_names), dict(known_info)
+
+    if not lt:
+        print("⚠️ No trained member templates — open app enroll again or call /train")
+        return {'status': 'no_templates', 'ts': ts}
+
+    per_member_scores = {}
+    for i, kt in enumerate(lt):
+        score = compare_templates(templ, kt)
+        per_member_scores.setdefault(ln[i], []).append(score)
+
+    ranked = []
+    for name, scores in per_member_scores.items():
+        top_scores = sorted(scores, reverse=True)[:3]
+        final_score = 0.70 * top_scores[0] + 0.30 * (sum(top_scores) / len(top_scores))
+        ranked.append((name, final_score, top_scores[0], len(scores)))
+    ranked.sort(key=lambda item: item[1], reverse=True)
+
+    best_name = ranked[0][0] if ranked else None
+    best_score = ranked[0][1] if ranked else 0.0
+    second_score = ranked[1][1] if len(ranked) > 1 else 0.0
+    margin = best_score - second_score
+    scores_debug = [f"{name}={score:.3f}/max{max_score:.3f}/n{count}" for name, score, max_score, count in ranked[:5]]
+    print(f"🔍 scores: {', '.join(scores_debug)} | threshold={MATCH_THRESHOLD} margin={margin:.3f}")
+
+    if best_score < MATCH_THRESHOLD:
+        best_name = None
+    elif len(ranked) > 1 and margin < MATCH_MARGIN:
+        print(f"⚠️ Match rejected — margin {margin:.3f} < {MATCH_MARGIN}")
+        best_name = None
+
+    ts2 = int(time.time() * 1000)
+    if best_name:
+        info = li.get(best_name, {})
+        display_name = info.get('name', best_name)
+        print(f"✅ {display_name} ({best_score*100:.0f}%)")
+        payload = {
+            'matched': True, 'name': display_name,
+            'id': info.get('id', ''), 'user_id': info.get('user_id', ''), 'role': info.get('role', ''),
+            'confidence': round(best_score, 3), 'ts': ts2,
+        }
+        publish(TOPIC_FACE_RESULT, payload)
+        return payload
+    else:
+        print(f"⚠️ Stranger ({best_score*100:.0f}%)")
+        payload = {
+            'matched': False, 'name': 'Người lạ',
+            'confidence': round(best_score, 3), 'ts': ts2,
+        }
+        publish(TOPIC_FACE_ALERT, payload)
+        return payload
+
 def _capturer():
     """Single-loop pipeline:
     - Lấy 1 frame mỗi CAPTURE_INTERVAL giây
@@ -276,6 +512,8 @@ def _capturer():
       tránh nhận diện lại cùng 1 khuôn mặt nhiều lần liên tiếp
     """
     print(f"📸 Capturer started — interval={CAPTURE_INTERVAL}s, cooldown={COOLDOWN_SECONDS}s")
+    prev_face_bbox = None
+    stable_face_count = 0
 
     while True:
         t0 = time.time()
@@ -287,28 +525,12 @@ def _capturer():
 
         ts = int(time.time() * 1000)
 
-        # ── Detect ──────────────────────────────────────────
-        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-        res = detector.process(rgb)
         fh, fw = frame.shape[:2]
-        faces = []
-        if res.detections:
-            for det in res.detections:
-                b = det.location_data.relative_bounding_box
-                x, y = int(b.xmin * fw), int(b.ymin * fh)
-                w, h = int(b.width * fw), int(b.height * fh)
-                mx, my = int(w * 0.2), int(h * 0.2)
-                x, y = max(0, x - mx), max(0, y - my)
-                w, h = min(fw - x, w + 2*mx), min(fh - y, h + 2*my)
-                if w >= 40 and h >= 40:
-                    faces.append({'bbox': (x, y, w, h), 'score': float(det.score[0])})
-        if not faces:
-            cascade = cv2.CascadeClassifier(cv2.data.haarcascades + 'haarcascade_frontalface_default.xml')
-            gray = cv2.equalizeHist(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY))
-            for (x, y, w, h) in cascade.detectMultiScale(gray, 1.05, 3, minSize=(30, 30)):
-                faces.append({'bbox': (x, y, int(w), int(h)), 'score': 0.7})
+        faces = detect_faces(frame)
 
         if not faces:
+            prev_face_bbox = None
+            stable_face_count = 0
             publish(TOPIC_FACE_BOX, {'clear': True, 'ts': ts})
             print("🚫 No face")
             elapsed = time.time() - t0
@@ -317,7 +539,14 @@ def _capturer():
 
         best = max(faces, key=lambda f: f['score'])
         x, y, w, h = best['bbox']
-        print(f"👤 face score={best['score']:.2f}")
+        iou = _bbox_iou(prev_face_bbox, best['bbox'])
+        if iou >= FACE_CONFIRM_IOU:
+            stable_face_count += 1
+        else:
+            stable_face_count = 1
+        prev_face_bbox = best['bbox']
+
+        print(f"👤 face score={best['score']:.2f} source={best.get('source', 'unknown')} stable={stable_face_count}/{FACE_CONFIRM_FRAMES} iou={iou:.2f}")
 
         publish(TOPIC_FACE_BOX, {
             'x': round(x / fw, 4), 'y': round(y / fh, 4),
@@ -325,9 +554,16 @@ def _capturer():
             'ts': ts,
         })
 
+        if stable_face_count < FACE_CONFIRM_FRAMES:
+            print("⏳ Face candidate not stable enough — wait next frame")
+            elapsed = time.time() - t0
+            time.sleep(max(0.0, CAPTURE_INTERVAL - elapsed))
+            continue
+
         # ── Match ────────────────────────────────────────────
         templ = extract_template(frame, best['bbox'])
         if templ is None:
+            print("⚠️ Face crop/template failed — skip matching")
             elapsed = time.time() - t0
             time.sleep(max(0.0, CAPTURE_INTERVAL - elapsed))
             continue
@@ -336,18 +572,36 @@ def _capturer():
             lt, ln, li = list(known_templates), list(known_names), dict(known_info)
 
         if not lt:
+            print("⚠️ No trained member templates — open app enroll again or call /train")
             elapsed = time.time() - t0
             time.sleep(max(0.0, CAPTURE_INTERVAL - elapsed))
             continue
 
-        best_score, best_name = 0.0, None
-        scores_debug = []
+        per_member_scores = {}
         for i, kt in enumerate(lt):
             score = compare_templates(templ, kt)
-            scores_debug.append(f"{ln[i]}={score:.3f}")
-            if score > MATCH_THRESHOLD and score > best_score:
-                best_score, best_name = score, ln[i]
-        print(f"🔍 scores: {', '.join(scores_debug)} | threshold={MATCH_THRESHOLD}")
+            per_member_scores.setdefault(ln[i], []).append(score)
+
+        ranked = []
+        for name, scores in per_member_scores.items():
+            top_scores = sorted(scores, reverse=True)[:3]
+            # Blend max và mean top-3: ổn định hơn so với chỉ max 1 template
+            final_score = 0.70 * top_scores[0] + 0.30 * (sum(top_scores) / len(top_scores))
+            ranked.append((name, final_score, top_scores[0], len(scores)))
+        ranked.sort(key=lambda item: item[1], reverse=True)
+
+        best_name = ranked[0][0] if ranked else None
+        best_score = ranked[0][1] if ranked else 0.0
+        second_score = ranked[1][1] if len(ranked) > 1 else 0.0
+        margin = best_score - second_score
+        scores_debug = [f"{name}={score:.3f}/max{max_score:.3f}/n{count}" for name, score, max_score, count in ranked[:5]]
+        print(f"🔍 scores: {', '.join(scores_debug)} | threshold={MATCH_THRESHOLD} margin={margin:.3f}")
+
+        if best_score < MATCH_THRESHOLD:
+            best_name = None
+        elif len(ranked) > 1 and margin < MATCH_MARGIN:
+            print(f"⚠️ Match rejected — margin {margin:.3f} < {MATCH_MARGIN}")
+            best_name = None
 
         now = time.time()
         ts2 = int(now * 1000)
@@ -410,24 +664,31 @@ def load_known_faces():
     global known_templates, known_names, known_info
     nt, nn, ni = [], [], {}
     conn = get_db()
+    member_count = 0
     for row in conn.execute("SELECT * FROM members").fetchall():
         key = f"{row['user_id']}_{row['name']}"
+        member_has_template = False
         for p in ['pose1', 'pose2', 'pose3']:
             path = row[p]
             if path and os.path.exists(path):
                 bgr = cv2.imread(path)
                 if bgr is not None:
-                    faces = detect_faces(bgr)
-                    if faces:
-                        best = max(faces, key=lambda f: f['score'])
-                        t = extract_template(bgr, best['bbox'])
-                        if t is not None:
+                    pose_num = int(p[-1])
+                    crop, source = _member_crop(bgr, pose_num)
+                    if crop is not None:
+                        for aug in _augment_face_crops(crop):
+                            t = _embedding_from_crop(aug)
                             nt.append(t); nn.append(key)
-                            ni[key] = {'id': row['id'], 'user_id': row['user_id'], 'role': row['role'], 'name': row['name']}
+                            member_has_template = True
+                        ni[key] = {'id': row['id'], 'user_id': row['user_id'], 'role': row['role'], 'name': row['name']}
+                    else:
+                        print(f"⚠️ Cannot train {row['name']} {p}: no usable crop")
+        if member_has_template:
+            member_count += 1
     conn.close()
     with lock:
         known_templates, known_names, known_info = nt, nn, ni
-    print(f"📚 Loaded {len(nt)} face templates from {len(set(nn))} members")
+    print(f"📚 Trained {RECOGNIZER_VERSION}: {len(nt)} templates from {member_count} members")
 
 # ============================================================
 # REST API — chỉ dành cho Flutter enroll/delete/sync
@@ -452,8 +713,11 @@ def enroll():
     pose    = int(data.get('pose', 1))
     img_data = base64.b64decode(data['image_base64'])
     bgr = cv2.imdecode(np.frombuffer(img_data, np.uint8), cv2.IMREAD_COLOR)
-    if bgr is None or not detect_faces(bgr):
+    if bgr is None:
         return jsonify({'error': 'No face found in image'}), 400
+    crop, crop_source = _member_crop(bgr, pose)
+    if crop is None:
+        return jsonify({'error': 'No usable face crop in image'}), 400
     os.makedirs(IMG_DIR, exist_ok=True)
     path = os.path.join(IMG_DIR, f"{user_id}_{m_id}_pose{pose}.jpg")
     cv2.imwrite(path, bgr)
@@ -466,7 +730,7 @@ def enroll():
                      (m_id, user_id, name, role, avatar, path, datetime.now().isoformat()))
     conn.commit(); conn.close()
     load_known_faces()
-    return jsonify({'message': 'Enrolled', 'pose': pose}), 200
+    return jsonify({'message': 'Enrolled', 'pose': pose, 'crop_source': crop_source}), 200
 
 @app.route('/delete', methods=['POST'])
 def delete_member():
@@ -483,6 +747,25 @@ def delete_member():
     conn.commit(); conn.close()
     load_known_faces()
     return jsonify({'message': 'Deleted'}), 200
+
+@app.route('/train', methods=['POST', 'GET'])
+def train_faces():
+    """Train lại recognizer từ ảnh pose đã lưu trong members.db.
+    Không cần gọi khi enroll/delete vì hai API đó tự train lại.
+    API này dùng khi copy members.db/img từ máy khác hoặc muốn reload thủ công.
+    """
+    load_known_faces()
+    with lock:
+        template_count = len(known_templates)
+        member_count = len(set(known_names))
+    return jsonify({
+        'message': 'Trained',
+        'recognizer': RECOGNIZER_VERSION,
+        'templates': template_count,
+        'members': member_count,
+        'threshold': MATCH_THRESHOLD,
+        'margin': MATCH_MARGIN,
+    }), 200
 
 @app.route('/config', methods=['POST', 'GET'])
 def set_config():
@@ -511,13 +794,32 @@ def set_config():
 def status():
     with lock:
         count = len(known_templates)
+        member_count = len(set(known_names))
     return jsonify({
         'status': 'running',
         'esp32': f"{ESP32_IP}:{ESP32_CAPTURE_PORT}",
         'templates': count,
+        'members': member_count,
+        'recognizer': RECOGNIZER_VERSION,
+        'threshold': MATCH_THRESHOLD,
+        'margin': MATCH_MARGIN,
         'mqtt': mqtt_connected,
         'workers': 1,
     }), 200
+
+@app.route('/api/recognize', methods=['POST'])
+def api_recognize():
+    img_bytes = request.data
+    if not img_bytes:
+        return jsonify({"error": "No image data"}), 400
+    np_arr = np.frombuffer(img_bytes, np.uint8)
+    frame = cv2.imdecode(np_arr, cv2.IMREAD_COLOR)
+    if frame is None:
+        return jsonify({"error": "Invalid JPEG"}), 400
+
+    # Gọi hàm xử lý nhận diện khuôn mặt & publish MQTT
+    result = process_frame_and_publish(frame)
+    return jsonify({"status": "ok", "result": result}), 200
 
 @app.route('/health', methods=['GET'])
 def health():
@@ -556,40 +858,22 @@ def start_mdns(port=5000):
 # MAIN
 # ============================================================
 if __name__ == '__main__':
+    from waitress import serve
     os.makedirs(IMG_DIR, exist_ok=True)
     os.makedirs(TEMP_DIR, exist_ok=True)
     init_db()
     load_known_faces()
     init_mqtt()
 
-    # Recognition pipeline
-    _start_recognition_worker()
+    # Chỉ chạy loop capturer nếu cờ ENABLE_CAPTURER=true (mặc định tắt trên cloud/Render)
+    ENABLE_CAPTURER = os.environ.get("ENABLE_CAPTURER", "false").lower() in ("true", "1", "yes")
+    if ENABLE_CAPTURER:
+        _start_recognition_worker()
+    else:
+        print("ℹ️ Capturer background worker is disabled. Frames will be processed via POST /api/recognize")
 
-    # mDNS: Flutter tự tìm thấy server trên LAN, không cần nhập IP
-    zc, mdns_info = start_mdns(port=5000)
-
-    print(f"🚀 AI Server: http://0.0.0.0:5000")
-    print(f"📹 ESP32 stream (Flutter): http://{ESP32_IP}:81/stream")
-    print(f"📸 ESP32 capture (AI):     http://{ESP32_IP}:{ESP32_CAPTURE_PORT}/capture")
+    port = int(os.environ.get("PORT", 5000))
+    print(f"🚀 AI Server starting on port {port}")
     print(f"📡 MQTT: {MQTT_BROKER}:{MQTT_PORT}")
+    serve(app, host="0.0.0.0", port=port)
 
-    # Chạy Flask trên thread riêng — không block stdout
-    def _run_server():
-        try:
-            from waitress import serve
-            serve(app, host='0.0.0.0', port=5000, threads=8)
-        except ImportError:
-            app.run(host='0.0.0.0', port=5000, debug=False, threaded=True)
-
-    threading.Thread(target=_run_server, daemon=True).start()
-    print("🚀 Running with waitress on :5000")
-
-    try:
-        while True:
-            time.sleep(1)
-    except KeyboardInterrupt:
-        print("⛔ Shutting down...")
-    finally:
-        if zc and mdns_info:
-            zc.unregister_service(mdns_info)
-            zc.close()

@@ -7,6 +7,8 @@
 #include "esp_camera.h"
 #include "esp_http_server.h"
 #include <WiFi.h>
+#include <HTTPClient.h>
+#include <WiFiClientSecure.h>
 #include <Preferences.h>
 #include <ESPmDNS.h>
 #include <BLEDevice.h>
@@ -389,6 +391,37 @@ void checkFactoryReset() {
 }
 
 // ============================================================
+// RENDER AI CLOUD PUSH
+// ============================================================
+unsigned long lastSendAI = 0;
+unsigned long lastWifiCheck = 0;
+const char* renderAiUrl = "https://smarthome-face-ai.onrender.com/api/recognize"; // Thay bằng URL Render thật của bạn
+
+void sendFrameToRender() {
+  if (WiFi.status() != WL_CONNECTED) return;
+
+  camera_fb_t * fb = esp_camera_fb_get();
+  if (!fb) return;
+
+  WiFiClientSecure client;
+  client.setInsecure();
+
+  HTTPClient http;
+  http.setTimeout(5000); // Tránh treo mạch nếu mạng chậm
+  if (http.begin(client, renderAiUrl)) {
+    http.addHeader("Content-Type", "image/jpeg");
+    int httpCode = http.POST(fb->buf, fb->len);
+    if (httpCode > 0) {
+      Serial.printf("Render AI response: %d\n", httpCode);
+    } else {
+      Serial.printf("Render AI error: %s\n", http.errorToString(httpCode).c_str());
+    }
+    http.end();
+  }
+  esp_camera_fb_return(fb);
+}
+
+// ============================================================
 // SETUP
 // ============================================================
 void setup() {
@@ -453,15 +486,26 @@ void loop() {
     }
   }
 
-  // WiFi watchdog: auto-reconnect if dropped
-  if (WiFi.status() != WL_CONNECTED && httpd != nullptr) {
-    Serial.println("⚠️ WiFi lost — reconnecting...");
-    prefs.begin("wifi", true);
-    String ssid = prefs.getString("ssid", "");
-    String pass = prefs.getString("pass", "");
-    prefs.end();
-    if (!ssid.isEmpty()) connectWiFi(ssid, pass);
+  // Gửi ảnh lên Render AI mỗi 2 giây khi đang ở chế độ camera
+  if (httpd != nullptr && WiFi.status() == WL_CONNECTED) {
+    if (millis() - lastSendAI > 2000) {
+      lastSendAI = millis();
+      sendFrameToRender();
+    }
   }
 
-  delay(5000);  // check every 5s — loop does almost nothing
+  // WiFi watchdog: auto-reconnect if dropped (kiểm tra mỗi 5 giây)
+  if (millis() - lastWifiCheck > 5000) {
+    lastWifiCheck = millis();
+    if (WiFi.status() != WL_CONNECTED && httpd != nullptr) {
+      Serial.println("⚠️ WiFi lost — reconnecting...");
+      prefs.begin("wifi", true);
+      String ssid = prefs.getString("ssid", "");
+      String pass = prefs.getString("pass", "");
+      prefs.end();
+      if (!ssid.isEmpty()) connectWiFi(ssid, pass);
+    }
+  }
+
+  delay(50);
 }

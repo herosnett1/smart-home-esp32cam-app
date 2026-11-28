@@ -1,0 +1,8 @@
+flask
+waitress
+numpy
+opencv-python-headless
+paho-mqtt
+mediapipe
+scikit-image
+Pillow
