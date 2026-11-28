@@ -81,14 +81,21 @@ class BLEConn : public BLEServerCallbacks {
 class SSIDcb : public BLECharacteristicCallbacks {
   void onWrite(BLECharacteristic* c) {
     rxSSID = c->getValue().c_str();
+    rxSSID.trim();
     Serial.println("📥 SSID: " + rxSSID);
+    if (rxSSID.length() > 0 && rxPass.length() > 0) {
+      wifiReceived = true;
+    }
   }
 };
 class PASScb : public BLECharacteristicCallbacks {
   void onWrite(BLECharacteristic* c) {
     rxPass = c->getValue().c_str();
-    wifiReceived = true;
+    rxPass.trim();
     Serial.println("📥 Password received");
+    if (rxSSID.length() > 0 && rxPass.length() > 0) {
+      wifiReceived = true;
+    }
   }
 };
 
@@ -271,7 +278,7 @@ void loadAndConnect() {
 
   Serial.println("📂 Saved WiFi: " + ssid);
   WiFi.mode(WIFI_STA);
-  WiFi.config(STATIC_IP, GATEWAY, SUBNET, DNS1);
+  // WiFi.config(STATIC_IP, GATEWAY, SUBNET, DNS1);
   WiFi.begin(ssid.c_str(), pass.c_str());
   WiFi.setSleep(false);
 
@@ -290,7 +297,7 @@ void loadAndConnect() {
 
 bool connectWiFi(const String& ssid, const String& pass) {
   WiFi.mode(WIFI_STA);
-  WiFi.config(STATIC_IP, GATEWAY, SUBNET, DNS1);
+  // WiFi.config(STATIC_IP, GATEWAY, SUBNET, DNS1);
   WiFi.begin(ssid.c_str(), pass.c_str());
   WiFi.setSleep(false);
 
