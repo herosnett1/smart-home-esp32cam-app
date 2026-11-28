@@ -469,7 +469,7 @@ void setup() {
 // LOOP — minimal: just factory reset check + WiFi watchdog
 // ============================================================
 void loop() {
-  checkFactoryReset();
+  // checkFactoryReset(); // Disabled: GPIO0 noise during HTTPS/WiFi TX triggers false reset
 
   // BLE provisioning flow
   if (wifiReceived) {
