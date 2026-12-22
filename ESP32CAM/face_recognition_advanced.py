@@ -63,23 +63,23 @@ _NO_PROXY = {"http": "", "https": ""}
 # Recognition tuning
 CAPTURE_INTERVAL  = 1.0    # giây giữa mỗi lần lấy frame
 NUM_WORKERS       = 1      # 1 worker đủ — AI xử lý ~23ms, capture 1 frame/s
-MATCH_THRESHOLD   = 0.62   # ngưỡng cho embedding HOG + LBP + grayscale + color
+MATCH_THRESHOLD   = 0.55   # ngưỡng cho embedding HOG + LBP + grayscale + color
 MATCH_MARGIN      = 0.035  # best phải hơn người thứ hai tối thiểu mức này
 COOLDOWN_SECONDS  = 6.0    # sau nhận diện thành công, dừng capture 6s
 FACE_SIZE         = 96     # crop chuẩn lớn hơn 64x64 để giữ chi tiết hơn
 RECOGNIZER_VERSION = "hog_lbp_color_v2"
 
 # Face detection guard — tránh nhận nhầm đồ vật/chuyển động thành khuôn mặt
-FACE_DETECTION_CONFIDENCE = 0.72
+FACE_DETECTION_CONFIDENCE = 0.45
 TRAIN_FACE_DETECTION_CONFIDENCE = 0.45
 ENROLL_FACE_DETECTION_CONFIDENCE = 0.45
-FACE_CONFIRM_FRAMES       = 2
+FACE_CONFIRM_FRAMES       = 1    # phản hồi mở cửa ngay trong 1 frame ổn định
 FACE_CONFIRM_IOU          = 0.30
-FACE_MIN_AREA_RATIO       = 0.015
+FACE_MIN_AREA_RATIO       = 0.01
 FACE_MAX_AREA_RATIO       = 0.45
 FACE_MIN_ASPECT_RATIO     = 0.65
 FACE_MAX_ASPECT_RATIO     = 1.55
-ENABLE_HAAR_FALLBACK      = False
+ENABLE_HAAR_FALLBACK      = True
 
 # MQTT topics — phải khớp với AppConfig trong Flutter
 TOPIC_FACE_RESULT = "home/face_recognition/result"
@@ -138,11 +138,26 @@ def on_connect(client, userdata, flags, rc, props=None):
         mqtt_connected = True
         print("✅ MQTT connected")
         try:
-            my_ip = _get_lan_ip()
-            client.publish('home/server/ip', json.dumps({'ip': my_ip, 'port': 5000}), qos=1, retain=True)
-            print(f"📡 Published server IP: {my_ip}:5000 → Flutter tự cấu hình")
+            public_url = os.environ.get("AI_PUBLIC_URL") or os.environ.get("RENDER_EXTERNAL_URL", "")
+            public_url = public_url.strip().rstrip("/")
+            if not public_url and os.environ.get("RENDER"):
+                public_url = "https://smarthome-face-ai.onrender.com"
+
+            if public_url:
+                client.publish(
+                    'home/server/ip',
+                    json.dumps({'url': public_url, 'ip': public_url, 'port': 443}),
+                    qos=1,
+                    retain=True,
+                )
+                print(f"📡 Published cloud AI URL: {public_url} → Flutter tự cấu hình")
+            else:
+                port = int(os.environ.get("PORT", 5000))
+                my_ip = _get_lan_ip()
+                client.publish('home/server/ip', json.dumps({'ip': my_ip, 'port': port}), qos=1, retain=True)
+                print(f"📡 Published server IP: {my_ip}:{port} → Flutter tự cấu hình")
         except Exception as e:
-            print(f"⚠️ Cannot get local IP: {e}")
+            print(f"⚠️ Cannot publish server address: {e}")
     else:
         mqtt_connected = False
         print(f"❌ MQTT connect failed: {rc}")
@@ -243,8 +258,10 @@ def _bbox_iou(a, b):
 
 def detect_faces(frame, min_confidence=FACE_DETECTION_CONFIDENCE, allow_haar=ENABLE_HAAR_FALLBACK):
     faces = []
-    with mp_face.FaceDetection(model_selection=1, min_detection_confidence=min_confidence) as fd:
-        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+    # Tăng sáng nhẹ trước khi đưa vào MediaPipe để bắt mặt tốt hơn trong phòng tối
+    enhanced_frame = enhance(frame)
+    with mp_face.FaceDetection(model_selection=0, min_detection_confidence=min_confidence) as fd:
+        rgb = cv2.cvtColor(enhanced_frame, cv2.COLOR_BGR2RGB)
         res = fd.process(rgb)
         if res.detections:
             h, w = frame.shape[:2]
@@ -254,14 +271,14 @@ def detect_faces(frame, min_confidence=FACE_DETECTION_CONFIDENCE, allow_haar=ENA
                 fw, fh = int(b.width * w), int(b.height * h)
                 score = float(det.score[0])
                 bbox = _expand_face_box(frame, (x, y, fw, fh))
-                if bbox[2] >= 40 and bbox[3] >= 40 and _valid_face_box(frame, bbox, score, min_confidence):
+                if bbox[2] >= 35 and bbox[3] >= 35 and _valid_face_box(frame, bbox, score, min_confidence):
                     faces.append({'bbox': bbox, 'score': score, 'source': 'mediapipe'})
     if not faces and allow_haar:
         cascade = cv2.CascadeClassifier(cv2.data.haarcascades + 'haarcascade_frontalface_default.xml')
-        gray = cv2.equalizeHist(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY))
-        for (x, y, w, h) in cascade.detectMultiScale(gray, 1.08, 5, minSize=(45, 45)):
+        gray = cv2.equalizeHist(cv2.cvtColor(enhanced_frame, cv2.COLOR_BGR2GRAY))
+        for (x, y, w, h) in cascade.detectMultiScale(gray, 1.08, 4, minSize=(35, 35)):
             bbox = (x, y, w, h)
-            if _valid_face_box(frame, bbox, min_confidence):
+            if _valid_face_box(frame, bbox, min_confidence, min_confidence):
                 faces.append({'bbox': bbox, 'score': min_confidence, 'source': 'haar'})
     return faces
 
@@ -406,7 +423,7 @@ def compare_templates(t1, t2):
 # ============================================================
 
 detector = mp.solutions.face_detection.FaceDetection(
-    model_selection=1, min_detection_confidence=FACE_DETECTION_CONFIDENCE
+    model_selection=0, min_detection_confidence=FACE_DETECTION_CONFIDENCE
 )
 
 def _drain_capture(duration: float):
