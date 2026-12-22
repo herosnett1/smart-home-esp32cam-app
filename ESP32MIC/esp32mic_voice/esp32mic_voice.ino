@@ -10,7 +10,7 @@
  * INMP441: SCK=5, WS=6, SD=4
  */
 
-#include <phungthinh2611-project-1_inferencing.h>
+#include <smarthome2024-project-1_inferencing.h>
 #include <driver/i2s.h>
 #include <esp_mac.h>
 #include <WiFi.h>
@@ -23,10 +23,10 @@
 // ============================================================
 #define AP_NAME      "SmartHome-Voice"  // Tên AP khi chưa có WiFi
 
-#define MQTT_BROKER "1ef998ab22bd4df3bc84b3aea3525fa7.s1.eu.hivemq.cloud"
+#define MQTT_BROKER "x4110724.ala.asia-southeast1.emqxsl.com"
 #define MQTT_PORT   8883
-#define MQTT_USER   "phungthinh"
-#define MQTT_PASS   "@Phungthinh2611"
+#define MQTT_USER   "smarthome"
+#define MQTT_PASS   "Smarthome@2024"
 
 #define TOPIC_RESET_WIFI   "home/devices/voice/reset_wifi"
 #define TOPIC_STATUS       "home/devices/voice/status"

@@ -593,6 +593,6 @@ curl http://192.168.110.38:81/status
 
 ---
 
-**Tác giả:** Nguyen Phung Thinh  
+**Tác giả:** Nguyen Thanh Thinh  
 **Ngày tạo:** 10/04/2026  
 **Version:** 1.0

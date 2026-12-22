@@ -27,10 +27,10 @@
 // ============================================================
 // CONFIG
 // ============================================================
-#define MQTT_BROKER     "1ef998ab22bd4df3bc84b3aea3525fa7.s1.eu.hivemq.cloud"
+#define MQTT_BROKER     "x4110724.ala.asia-southeast1.emqxsl.com"
 #define MQTT_PORT       8883
-#define MQTT_USER       "phungthinh"
-#define MQTT_PASS       "@Phungthinh2611"
+#define MQTT_USER       "smarthome"
+#define MQTT_PASS       "Smarthome@2024"
 #define MQTT_CLIENT_ID  "esp32s3_relay_01"
 
 #define DOOR_UNLOCK_PIN 4
