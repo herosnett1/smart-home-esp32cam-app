@@ -1,12 +1,12 @@
 import '../services/device_config_service.dart';
 
 class AppConfig {
-  // MQTT Broker (HiveMQ Cloud — TCP SSL port 8883)
-  static const String mqttHost     = '1ef998ab22bd4df3bc84b3aea3525fa7.s1.eu.hivemq.cloud';
+  // MQTT Broker (EMQX Cloud Serverless — TCP SSL port 8883)
+  static const String mqttHost     = 'x4110724.ala.asia-southeast1.emqxsl.com';
   static const int    mqttPort     = 8883;
-  static const int    mqttWsPort   = 8884;
-  static const String mqttUsername = 'phungthinh';
-  static const String mqttPassword = '@Phungthinh2611';
+  static const int    mqttWsPort   = 8084;
+  static const String mqttUsername = 'smarthome';
+  static const String mqttPassword = 'Smarthome@2024';
 
   // Python AI Server — IP lưu trong SharedPreferences, thay đổi qua Settings screen
   static String get aiBaseUrl => DeviceConfigService.instance.aiBaseUrl;
