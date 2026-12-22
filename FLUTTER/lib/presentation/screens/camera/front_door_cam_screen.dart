@@ -26,6 +26,7 @@ class _FrontDoorCamScreenState extends State<FrontDoorCamScreen> {
   Key _streamKey = UniqueKey();
   bool _isStreamActive = true;
   Timer? _retryTimer;
+  bool _isScanning = false;
 
   List<Map<String, dynamic>> _recognizedFaces = [];
 
@@ -96,6 +97,33 @@ class _FrontDoorCamScreenState extends State<FrontDoorCamScreen> {
     setState(() => _streamKey = UniqueKey());
   }
 
+  Future<void> _toggleFaceScan() async {
+    final url = _isScanning ? AppConfig.scanStopUrl : AppConfig.scanStartUrl;
+    setState(() => _isScanning = !_isScanning);
+    try {
+      final res = await http
+          .post(
+            Uri.parse(url),
+            headers: {'Content-Type': 'application/json'},
+            body: jsonEncode({'duration': 15}),
+          )
+          .timeout(const Duration(seconds: 30));
+      if (res.statusCode != 200 && mounted) {
+        setState(() => _isScanning = !_isScanning);
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Lỗi điều khiển quét: ${res.statusCode}')),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() => _isScanning = false);
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Không kết nối được AI Server')),
+        );
+      }
+    }
+  }
+
   void _onStreamError() {
     if (!mounted) return;
     _retryTimer?.cancel();
@@ -148,6 +176,10 @@ class _FrontDoorCamScreenState extends State<FrontDoorCamScreen> {
                 child: _buildCameraUrlTile(ac),
               ),
             ),
+            SliverToBoxAdapter(child: const SizedBox(height: 16)),
+            SliverToBoxAdapter(child: _buildCameraFeed(ac)),
+            SliverToBoxAdapter(child: const SizedBox(height: 16)),
+            SliverToBoxAdapter(child: _buildActionButtons(ac)),
             SliverToBoxAdapter(child: const SizedBox(height: 24)),
             SliverToBoxAdapter(child: _buildActivitySection(ac)),
             SliverToBoxAdapter(child: const SizedBox(height: 24)),
@@ -396,13 +428,32 @@ class _FrontDoorCamScreenState extends State<FrontDoorCamScreen> {
   Widget _buildActionButtons(AC ac) {
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 20),
-      child: Row(
+      child: Column(
         children: [
-          Expanded(child: _actionBtn(ac, 'Members', Icons.people_alt_rounded, ac.accentLight, isPrimary: true, onTap: _goToMembers)),
-          const SizedBox(width: 12),
-          Expanded(child: _actionBtn(ac, 'Snapshot', Icons.camera_alt_rounded, AppColors.info, onTap: _takeSnapshot)),
-          const SizedBox(width: 12),
-          Expanded(child: _actionBtn(ac, 'Alarm', Icons.campaign_rounded, AppColors.warning)),
+          Row(
+            children: [
+              Expanded(child: _actionBtn(ac, 'Members', Icons.people_alt_rounded, ac.accentLight, isPrimary: true, onTap: _goToMembers)),
+              const SizedBox(width: 12),
+              Expanded(child: _actionBtn(ac, 'Snapshot', Icons.camera_alt_rounded, AppColors.info, onTap: _takeSnapshot)),
+              const SizedBox(width: 12),
+              Expanded(child: _actionBtn(ac, 'Alarm', Icons.campaign_rounded, AppColors.warning)),
+            ],
+          ),
+          const SizedBox(height: 12),
+          SizedBox(
+            width: double.infinity,
+            child: ElevatedButton.icon(
+              onPressed: _toggleFaceScan,
+              icon: Icon(_isScanning ? Icons.stop_circle : Icons.face_retouching_natural),
+              label: Text(_isScanning ? 'Dừng quét' : 'Quét mở cửa (15s)'),
+              style: ElevatedButton.styleFrom(
+                backgroundColor: _isScanning ? Colors.red : Colors.green,
+                foregroundColor: Colors.white,
+                padding: const EdgeInsets.symmetric(vertical: 14),
+                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+              ),
+            ),
+          ),
         ],
       ),
     );

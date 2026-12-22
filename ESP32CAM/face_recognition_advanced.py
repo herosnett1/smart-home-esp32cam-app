@@ -97,6 +97,8 @@ known_names      = []
 known_info       = {}
 mqtt_client      = None
 mqtt_connected   = False
+scan_enabled     = False
+scan_until       = 0.0
 
 # ============================================================
 # MQTT
@@ -534,6 +536,17 @@ def _capturer():
     stable_face_count = 0
 
     while True:
+        global scan_enabled, scan_until
+        # Chỉ quét khi có lệnh từ app Flutter
+        if not scan_enabled or time.time() > scan_until:
+            if scan_enabled:
+                scan_enabled = False
+                prev_face_bbox = None
+                stable_face_count = 0
+                publish(TOPIC_FACE_BOX, {'clear': True, 'ts': int(time.time() * 1000)})
+                print("⏸️ Hết thời gian quét — tự dừng")
+            time.sleep(0.5)
+            continue
         t0 = time.time()
         frame = capture_frame()
         if frame is None:
@@ -632,6 +645,7 @@ def _capturer():
                 'id': info.get('id', ''), 'user_id': info.get('user_id', ''), 'role': info.get('role', ''),
                 'confidence': round(best_score, 3), 'ts': ts2,
             })
+            scan_enabled = False  # quét trúng mở cửa xong thì tự tắt luôn
             # Cooldown — vẫn capture để drain ESP32 buffer, không xử lý AI
             _drain_capture(COOLDOWN_SECONDS)
         else:
@@ -887,6 +901,30 @@ def start_mdns(port=5000):
     except Exception as e:
         print(f"⚠️ mDNS error: {e}")
         return None, None
+
+# ============================================================
+# SCAN CONTROL API
+# ============================================================
+@app.route('/scan/start', methods=['POST', 'GET'])
+def start_scan():
+    global scan_enabled, scan_until
+    if request.method == 'POST' and request.is_json:
+        duration = int(request.json.get('duration', 15))
+    else:
+        duration = int(request.args.get('duration', 15))
+    duration = max(5, min(60, duration))
+    scan_enabled = True
+    scan_until = time.time() + duration
+    print(f"▶️ Bắt đầu quét khuôn mặt trong {duration}s")
+    return jsonify({'scanning': True, 'duration': duration}), 200
+
+@app.route('/scan/stop', methods=['POST', 'GET'])
+def stop_scan():
+    global scan_enabled
+    scan_enabled = False
+    publish(TOPIC_FACE_BOX, {'clear': True, 'ts': int(time.time() * 1000)})
+    print("⏹️ Đã dừng quét khuôn mặt")
+    return jsonify({'scanning': False}), 200
 
 # ============================================================
 # MAIN

@@ -19,11 +19,13 @@ class AppConfig {
   static String get captureUrl => DeviceConfigService.instance.captureUrl;
 
   // AI endpoints
-  static String get enrollUrl  => '$aiBaseUrl/enroll';
-  static String get deleteUrl  => '$aiBaseUrl/delete';
-  static String get membersUrl => '$aiBaseUrl/members';
-  static String get configUrl  => '$aiBaseUrl/config';
-  static String get statusUrl  => '$aiBaseUrl/status';
+  static String get enrollUrl    => '$aiBaseUrl/enroll';
+  static String get deleteUrl    => '$aiBaseUrl/delete';
+  static String get membersUrl   => '$aiBaseUrl/members';
+  static String get configUrl    => '$aiBaseUrl/config';
+  static String get statusUrl    => '$aiBaseUrl/status';
+  static String get scanStartUrl => '$aiBaseUrl/scan/start';
+  static String get scanStopUrl  => '$aiBaseUrl/scan/stop';
 
   // MQTT Topics
   static const String topicFaceResult  = 'home/face_recognition/result';
